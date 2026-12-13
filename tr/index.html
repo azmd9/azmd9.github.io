@@ -50,6 +50,17 @@
   <label for="ws">Workstream</label>
   <select id="ws"></select>
   <button id="start" class="primary big">Start</button>
+  <button id="upload" class="big">Upload recording</button>
+  <input id="file" type="file" accept="audio/*,.m4a,.mp3,.wav,.aac" class="hidden">
+  <div id="upPanel" class="hidden">
+    <label for="upStart">Recording started at (check this)</label>
+    <input id="upStart" type="datetime-local" step="60">
+    <div id="upInfo" class="muted" style="margin-top:6px"></div>
+    <div class="row">
+      <button id="upGo" class="primary">Transcribe</button>
+      <button id="upCancel">Cancel</button>
+    </div>
+  </div>
   <div id="mainMsg" class="msg"></div>
 
   <h2>Recent</h2>
@@ -256,7 +267,7 @@ function meetingFile(m) {
     'status: ' + (m.end ? 'complete' : 'live'),
     'updated: ' + iso(new Date()),
     'gaps: ' + (m.gaps.length ? '[' + m.gaps.map(g => `"${g}"`).join(', ') + ']' : '[]'),
-    'device: iPhone',
+    'device: ' + (m.device || 'iPhone'),
     'model: ' + (m.model || ''),
     '---', '',
   ].join('\n');
@@ -264,11 +275,11 @@ function meetingFile(m) {
     .map(p => `[${hhmm(p.start)}]\n${p.text}`).join('\n\n');
   return head + body + '\n';
 }
-function saveLocal() {
-  if (!M) return;
+function saveLocal(m = M) {
+  if (!m) return;
   const recent = store.get('recent', []);
-  const rec = { path: M.path, ws: M.ws, start: +M.start, end: M.end ? +M.end : null, pushed: M.pushed, content: meetingFile(M) };
-  const i = recent.findIndex(r => r.path === M.path);
+  const rec = { path: m.path, ws: m.ws, start: +m.start, end: m.end ? +m.end : null, pushed: m.pushed, content: meetingFile(m) };
+  const i = recent.findIndex(r => r.path === m.path);
   if (i >= 0) recent[i] = rec; else recent.unshift(rec);
   store.set('recent', recent.slice(0, 15));
 }
@@ -417,6 +428,7 @@ async function renderMain() {
 
 $('start').onclick = async () => {
   if (!store.get('gkey', '') || !store.get('ghtoken', '')) { $('openSettings').onclick(); return; }
+  if (U) return;
   closeCtx();
   actx = new (window.AudioContext || window.webkitAudioContext)();
   actx.resume().catch(() => {});
@@ -459,6 +471,92 @@ $('stop').onclick = async () => {
   $('stop').disabled = false;
   show('main'); await renderMain();
   $('mainMsg').innerHTML = ok ? '<span class="ok">Saved to vault-inbox.</span>' : '<span class="err">Not saved yet. Use Retry save below.</span>';
+};
+
+// ---------- upload a recording (e.g. Voice Memos saved to Files) ----------
+let U = null;
+const z2 = n => String(n).padStart(2, '0');
+const localInput = d => `${d.getFullYear()}-${z2(d.getMonth() + 1)}-${z2(d.getDate())}T${z2(d.getHours())}:${z2(d.getMinutes())}`;
+async function decodeFile(f) {
+  const buf = await f.arrayBuffer();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx; try { ctx = new AC({ sampleRate: RATE }); } catch (e) { ctx = new AC(); }
+  try {
+    return await new Promise((res, rej) => { const p = ctx.decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); });
+  } finally { ctx.close().catch(() => {}); }
+}
+function pieceWav(ab, i, sec) {
+  const sr = ab.sampleRate, from = Math.floor(i * sec * sr), to = Math.min(ab.length, Math.floor((i + 1) * sec * sr));
+  const chans = []; for (let c = 0; c < ab.numberOfChannels; c++) chans.push(ab.getChannelData(c));
+  const ratio = sr / RATE, n = Math.floor((to - from) / ratio), out = new Int16Array(n);
+  for (let k = 0; k < n; k++) {
+    const a = from + Math.floor(k * ratio), b = Math.max(a + 1, Math.min(to, from + Math.floor((k + 1) * ratio)));
+    let s = 0, cnt = 0;
+    for (let j = a; j < b; j++) for (const ch of chans) { s += ch[j]; cnt++; }
+    const v = Math.max(-1, Math.min(1, s / cnt));
+    out[k] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  return b64FromBytes(wavBytes(out));
+}
+$('upload').onclick = () => {
+  if (!store.get('gkey', '') || !store.get('ghtoken', '')) { $('openSettings').onclick(); return; }
+  if (M || U) return;
+  $('file').value = ''; $('file').click();
+};
+$('file').onchange = async () => {
+  const f = $('file').files[0]; if (!f) return;
+  $('mainMsg').textContent = 'Reading recording...';
+  try {
+    const ab = await decodeFile(f);
+    const dur = ab.duration;
+    U = { ab, dur, name: f.name };
+    $('upStart').value = localInput(new Date(f.lastModified - dur * 1000));
+    $('upInfo').textContent = `${f.name}, ${Math.round(dur / 60)} min. The start time is a guess from the file; correct it if needed.`;
+    $('upPanel').classList.remove('hidden');
+    $('mainMsg').textContent = '';
+  } catch (e) {
+    U = null;
+    $('mainMsg').innerHTML = '<span class="err">Could not read this file: ' + (e && e.message ? e.message : e) + '</span>';
+  }
+};
+$('upCancel').onclick = () => {
+  if (U && U.running) { U.cancel = true; return; }
+  U = null; $('upPanel').classList.add('hidden'); $('mainMsg').textContent = '';
+};
+$('upGo').onclick = async () => {
+  if (!U || U.running) return;
+  const start = new Date($('upStart').value);
+  if (isNaN(start)) { alert('Enter the start time'); return; }
+  const ws = $('ws').value; store.set('lastWs', ws);
+  const sec = Math.max(store.get('debug', false) ? 2 : 30, +store.get('chunk', 60) || 60);
+  const n = Math.max(1, Math.ceil((U.dur - 0.5) / sec));
+  const m = { ws, start, end: null, gaps: [], device: 'iPhone (upload ' + U.name + ')', model: '', pushed: false,
+              path: (ws === 'private' ? 'personal/tr/' : 'tr/') + fileStamp(start) + '_' + ws + '.md',
+              pieces: Array.from({ length: n }, (_, i) => ({ start: new Date(+start + i * sec * 1000) })) };
+  U.running = true; $('upGo').disabled = true; $('upCancel').textContent = 'Stop';
+  await keepAwake();
+  const push = async () => { try { await ghPut(m.path, meetingFile(m), 'Transcript upload ' + m.path); m.pushed = true; } catch (e) { m.pushed = false; } saveLocal(m); };
+  try { m.model = await getModel(); } catch (e) {}
+  for (let i = 0; i < n && !U.cancel; i++) {
+    $('mainMsg').textContent = `Transcribing ${i + 1} of ${n}. Keep this app open.`;
+    const prev = i ? m.pieces[i - 1].text : '';
+    for (let t = 0; t < 5 && !U.cancel; t++) {
+      try { m.pieces[i].text = await transcribe(pieceWav(U.ab, i, sec), prev ? prev.slice(-600) : ''); break; }
+      catch (e) {
+        $('mainMsg').textContent = `Piece ${i + 1}: ${e.message.slice(0, 100)}. Retrying...`;
+        if (t === 4) m.pieces[i].text = '[transcription failed for this part: ' + e.message.slice(0, 80) + ']';
+        else await new Promise(r => setTimeout(r, [5, 15, 45, 90][t] * 1000));
+      }
+    }
+    if ((i + 1) % 10 === 0 && i + 1 < n) await push();
+  }
+  m.pieces.filter(p => p.text === undefined).forEach(p => { p.text = '[not transcribed: upload stopped before this part]'; });
+  m.end = new Date(+start + U.dur * 1000);
+  await push();
+  try { if (wakeLock) await wakeLock.release(); } catch (e) {}
+  U = null; $('upGo').disabled = false; $('upCancel').textContent = 'Cancel'; $('upPanel').classList.add('hidden');
+  await renderMain();
+  $('mainMsg').innerHTML = m.pushed ? '<span class="ok">Saved to vault-inbox.</span>' : '<span class="err">Not saved yet. Use Retry save below.</span>';
 };
 
 // a tap on the dark screen restarts the mic if iOS stopped it
