@@ -183,7 +183,10 @@ Output only the transcript lines, nothing else.`;
 async function transcribe(wavB64, prevTail) {
   const key = store.get('gkey', '');
   const model = await getModel();
-  const text = prevTail ? PROMPT + '\n\nPrevious text, for continuity only, do not repeat it:\n' + prevTail : PROMPT;
+  const vocab = store.get('vocab', []);
+  let text = PROMPT;
+  if (vocab.length) text += '\n\nSpelling list. When one of these names or terms is spoken, write it exactly like this. Never insert a name that was not spoken:\n' + vocab.join('; ');
+  if (prevTail) text += '\n\nPrevious text, for continuity only, do not repeat it:\n' + prevTail;
   const body = { contents: [{ role: 'user', parts: [{ text }, { inline_data: { mime_type: 'audio/wav', data: wavB64 } }] }] };
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
@@ -213,6 +216,17 @@ async function ghPut(path, content, message) {
     if (r.status !== 409 && r.status !== 422) throw new Error('GitHub ' + r.status + ': ' + (await r.text()).slice(0, 200));
   }
   throw new Error('GitHub: could not save after 3 tries');
+}
+async function loadVocab() {
+  try {
+    const r = await gh('/contents/vocab.txt');
+    if (r.ok) {
+      const j = await r.json();
+      const t = new TextDecoder().decode(Uint8Array.from(atob(j.content.replace(/\n/g, '')), c => c.charCodeAt(0)));
+      const list = t.split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('#'));
+      store.set('vocab', list);
+    }
+  } catch (e) {}
 }
 async function loadWorkstreams() {
   try {
@@ -375,6 +389,7 @@ function renderStat() {
     (M.pushError ? `\nsave failed, will retry` : '') + (M.note ? `\n${M.note.slice(0, 120)}` : '');
 }
 async function renderMain() {
+  loadVocab();
   const list = await loadWorkstreams();
   const sel = $('ws'), last = sel.value || store.get('lastWs', 'euroports-general');
   sel.innerHTML = list.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
@@ -477,6 +492,8 @@ $('test').onclick = async () => {
     const j = await r.json();
     if (!j.permissions || !j.permissions.push) throw new Error('GitHub token can read but not write vault-inbox');
     out.push('<span class="ok">GitHub token works for ' + REPO + '</span>');
+    await loadVocab();
+    out.push('<span class="ok">Spelling list: ' + store.get('vocab', []).length + ' names and terms</span>');
   } catch (e) { out.push('<span class="err">' + e.message + '</span>'); }
   $('setMsg').innerHTML = out.join('<br>');
 };
