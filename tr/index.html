@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Transcribe">
+<meta name="robots" content="noindex">
+<link rel="apple-touch-icon" href="icon.png">
+<title>Transcribe</title>
+<style>
+  :root { --bg:#0d1117; --fg:#e6edf3; --dim:#7d8590; --line:#30363d; --acc:#2f81f7; --red:#da3633; --ok:#3fb950; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.4 -apple-system, system-ui, sans-serif; }
+  body { padding:max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); min-height:100vh; }
+  h1 { font-size:22px; margin:4px 0 16px; }
+  h2 { font-size:16px; margin:24px 0 8px; color:var(--dim); font-weight:600; }
+  label { display:block; margin:12px 0 4px; color:var(--dim); font-size:14px; }
+  input, select { width:100%; padding:12px; font-size:16px; border-radius:10px; border:1px solid var(--line); background:#161b22; color:var(--fg); }
+  button { font-size:17px; padding:14px 18px; border-radius:12px; border:1px solid var(--line); background:#21262d; color:var(--fg); }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  button.danger { background:var(--red); border-color:var(--red); color:#fff; }
+  button.big { width:100%; padding:22px; font-size:20px; margin-top:16px; }
+  .row { display:flex; gap:8px; margin-top:12px; }
+  .row > * { flex:1; }
+  .muted { color:var(--dim); font-size:14px; }
+  .msg { margin-top:12px; font-size:14px; white-space:pre-wrap; }
+  .ok { color:var(--ok); } .err { color:#ff7b72; }
+  .hidden { display:none !important; }
+  .list { margin:0; padding:0; list-style:none; }
+  .list li { border-bottom:1px solid var(--line); padding:10px 0; font-size:14px; }
+  .list li button { font-size:14px; padding:6px 10px; margin-top:6px; }
+  /* recording screen: near black, low light */
+  #rec { position:fixed; inset:0; background:#000; color:#444; display:flex; flex-direction:column; justify-content:space-between; padding:max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); }
+  #rec .clock { font-size:56px; font-variant-numeric:tabular-nums; text-align:center; margin-top:20vh; color:#555; }
+  #rec .ws { text-align:center; color:#444; margin-top:8px; }
+  #rec .stat { text-align:center; font-size:13px; color:#3a3a3a; margin-top:16px; white-space:pre-wrap; }
+  #rec .last { font-size:13px; color:#333; max-height:30vh; overflow:hidden; margin-top:16px; }
+  #rec .dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:#5a1a1a; margin-right:8px; vertical-align:middle; }
+  #rec button { background:#111; border-color:#222; color:#666; }
+</style>
+</head>
+<body>
+
+<!-- Main screen -->
+<div id="main">
+  <h1>Transcribe</h1>
+  <label for="ws">Workstream</label>
+  <select id="ws"></select>
+  <button id="start" class="primary big">Start</button>
+  <div id="mainMsg" class="msg"></div>
+
+  <h2>Recent</h2>
+  <ul id="recent" class="list"></ul>
+
+  <div class="row" style="margin-top:24px">
+    <button id="openSettings">Settings</button>
+  </div>
+</div>
+
+<!-- Settings screen -->
+<div id="settings" class="hidden">
+  <h1>Settings</h1>
+  <p class="muted">Keys stay on this phone only (browser storage). The page itself holds no keys.</p>
+  <label for="gkey">Gemini API key</label>
+  <input id="gkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <label for="ghtoken">GitHub token (vault-inbox only)</label>
+  <input id="ghtoken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <label for="model">Gemini model</label>
+  <select id="model"><option value="">Auto (newest Flash)</option></select>
+  <label for="chunk">Seconds per piece</label>
+  <select id="chunk">
+    <option value="60">60 (time stamp every minute)</option>
+    <option value="120">120</option>
+  </select>
+  <div class="row">
+    <button id="test" class="primary">Save and test</button>
+    <button id="closeSettings">Back</button>
+  </div>
+  <div id="setMsg" class="msg"></div>
+</div>
+
+<!-- Recording screen -->
+<div id="rec" class="hidden">
+  <div>
+    <div class="clock" id="clock">00:00</div>
+    <div class="ws"><span class="dot"></span><span id="recWs"></span></div>
+    <div class="stat" id="stat"></div>
+    <div class="last" id="last"></div>
+  </div>
+  <button id="stop" class="big">Stop</button>
+</div>
+
+<script>
+'use strict';
+const REPO = 'azmd9/vault-inbox';
+const TZ = 'Europe/Brussels';
+const RATE = 16000;
+const PUSH_EVERY_CHUNKS = 3;
+const DEFAULT_WS = [
+  ['euroports-general','Euroports general'],
+  ['orbian','Orbian Flex Pay'],
+  ['factoring','Factoring'],
+  ['cash-presentation','Cash presentation'],
+  ['sf','SF (senior facility)'],
+  ['bmg-pool','BMG pool'],
+  ['palm','Palm'],
+  ['budget-2027','Budget 2027'],
+  ['card-to-account','Card to Account'],
+  ['unsure','Unsure (work)'],
+  ['private','Private'],
+];
+
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('tr.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('tr.' + k, JSON.stringify(v)); } catch (e) {} },
+};
+
+// ---------- time helpers (Belgian time) ----------
+function parts(d) {
+  const f = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false, timeZoneName:'longOffset' });
+  const o = {}; for (const p of f.formatToParts(d)) o[p.type] = p.value;
+  if (o.hour === '24') o.hour = '00';
+  o.offset = (o.timeZoneName || 'GMT+01:00').replace('GMT', '') || '+00:00';
+  return o;
+}
+const hhmm = d => { const p = parts(d); return p.hour + ':' + p.minute; };
+const iso = d => { const p = parts(d); return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}${p.offset}`; };
+const fileStamp = d => { const p = parts(d); return `${p.year}-${p.month}-${p.day}_${p.hour}${p.minute}`; };
+
+// ---------- base64 helpers ----------
+function b64FromBytes(bytes) {
+  let s = ''; const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) s += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  return btoa(s);
+}
+const b64FromText = t => b64FromBytes(new TextEncoder().encode(t));
+
+// ---------- WAV ----------
+function wavBytes(int16) {
+  const buf = new ArrayBuffer(44 + int16.length * 2), v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0,'RIFF'); v.setUint32(4, 36 + int16.length * 2, true); w(8,'WAVE'); w(12,'fmt ');
+  v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true); v.setUint32(24,RATE,true);
+  v.setUint32(28,RATE*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true); w(36,'data'); v.setUint32(40,int16.length*2,true);
+  new Int16Array(buf, 44).set(int16);
+  return new Uint8Array(buf);
+}
+
+// ---------- Gemini ----------
+async function listModels(key) {
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', { headers: { 'x-goog-api-key': key } });
+  if (!r.ok) throw new Error('Gemini ' + r.status + ': ' + (await r.text()).slice(0, 300));
+  const j = await r.json();
+  return (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace('models/', ''));
+}
+function pickModel(names) {
+  const bad = /(tts|image|live|audio|embed|lite|robotics|computer|thinking|exp|learnlm|gemma|nano|banana|transcribe|latest)/i;
+  const flash = names.filter(n => /flash/i.test(n) && !bad.test(n));
+  const ver = n => { const m = n.match(/gemini-(\d+(?:\.\d+)?)/); return m ? parseFloat(m[1]) : 0; };
+  flash.sort((a, b) => ver(b) - ver(a) || (a.includes('preview') - b.includes('preview')) || a.length - b.length);
+  return flash[0] || '';
+}
+async function getModel() {
+  const chosen = store.get('model', '');
+  if (chosen) return chosen;
+  const cached = store.get('autoModel', '');
+  if (cached) return cached;
+  const m = pickModel(await listModels(store.get('gkey', '')));
+  if (!m) throw new Error('No Flash model found for this key');
+  store.set('autoModel', m);
+  return m;
+}
+const PROMPT = `Transcribe this audio from a business meeting verbatim.
+The speakers mix Dutch (Flemish), English and French, often within one sentence. Write each word in the language it was spoken. Do not translate. Do not summarise.
+Separate speakers as "Speaker 1:", "Speaker 2:" and so on, one turn per line. Keep the numbering consistent with the previous text if it is given.
+The audio is one piece of a longer recording, so it may start or end in the middle of a sentence.
+Mark unclear words as [unclear]. If there is no speech, answer exactly: [no speech]
+Output only the transcript lines, nothing else.`;
+async function transcribe(wavB64, prevTail) {
+  const key = store.get('gkey', '');
+  const model = await getModel();
+  const text = prevTail ? PROMPT + '\n\nPrevious text, for continuity only, do not repeat it:\n' + prevTail : PROMPT;
+  const body = { contents: [{ role: 'user', parts: [{ text }, { inline_data: { mime_type: 'audio/wav', data: wavB64 } }] }] };
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
+  if (!r.ok) {
+    const t = (await r.text()).slice(0, 300);
+    if (r.status === 404 && !store.get('model', '')) store.set('autoModel', '');
+    throw new Error('Gemini ' + r.status + ': ' + t);
+  }
+  const j = await r.json();
+  const out = ((j.candidates || [])[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+  return out || '[no speech]';
+}
+
+// ---------- GitHub ----------
+async function gh(path, opts = {}) {
+  const r = await fetch('https://api.github.com/repos/' + REPO + path, { ...opts, headers: {
+    'Authorization': 'Bearer ' + store.get('ghtoken', ''), 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opts.headers || {}) } });
+  return r;
+}
+async function ghPut(path, content, message) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let sha;
+    const g = await gh('/contents/' + path);
+    if (g.ok) sha = (await g.json()).sha; else if (g.status !== 404) throw new Error('GitHub ' + g.status);
+    const r = await gh('/contents/' + path, { method: 'PUT', body: JSON.stringify({ message, content: b64FromText(content), sha }) });
+    if (r.ok) return;
+    if (r.status !== 409 && r.status !== 422) throw new Error('GitHub ' + r.status + ': ' + (await r.text()).slice(0, 200));
+  }
+  throw new Error('GitHub: could not save after 3 tries');
+}
+async function loadWorkstreams() {
+  try {
+    const r = await gh('/contents/workstreams.json');
+    if (r.ok) {
+      const j = await r.json();
+      const list = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(j.content.replace(/\n/g, '')), c => c.charCodeAt(0))));
+      if (Array.isArray(list) && list.length) { store.set('wsList', list); return list; }
+    }
+  } catch (e) {}
+  return store.get('wsList', DEFAULT_WS);
+}
+
+// ---------- meeting state ----------
+let M = null;          // current meeting
+let audio = null;      // audio graph
+let wakeLock = null;
+let tick = null;
+
+function meetingFile(m) {
+  const head = [
+    '---',
+    'workstream: ' + m.ws,
+    'start: ' + iso(m.start),
+    'end: ' + (m.end ? iso(m.end) : ''),
+    'duration_min: ' + Math.round(((m.end || new Date()) - m.start) / 60000),
+    'status: ' + (m.end ? 'complete' : 'live'),
+    'updated: ' + iso(new Date()),
+    'gaps: ' + (m.gaps.length ? '[' + m.gaps.map(g => `"${g}"`).join(', ') + ']' : '[]'),
+    'device: iPhone',
+    'model: ' + (m.model || ''),
+    '---', '',
+  ].join('\n');
+  const body = m.pieces.filter(p => p.text !== undefined).sort((a, b) => a.start - b.start)
+    .map(p => `[${hhmm(p.start)}]\n${p.text}`).join('\n\n');
+  return head + body + '\n';
+}
+function saveLocal() {
+  if (!M) return;
+  const recent = store.get('recent', []);
+  const rec = { path: M.path, ws: M.ws, start: +M.start, end: M.end ? +M.end : null, pushed: M.pushed, content: meetingFile(M) };
+  const i = recent.findIndex(r => r.path === M.path);
+  if (i >= 0) recent[i] = rec; else recent.unshift(rec);
+  store.set('recent', recent.slice(0, 15));
+}
+async function pushNow(final) {
+  if (!M) return;
+  const m = M;
+  if (m.pushing && !final) return;
+  while (m.pushing) await new Promise(r => setTimeout(r, 300));
+  m.pushing = true;
+  try {
+    await ghPut(m.path, meetingFile(m), (final ? 'Transcript complete ' : 'Transcript update ') + m.path);
+    m.pushed = true; m.lastPush = new Date(); m.pushError = '';
+  } catch (e) { m.pushed = false; m.pushError = e.message; }
+  m.pushing = false;
+  saveLocal();
+}
+
+// ---------- audio capture ----------
+let actx = null;  // one AudioContext per meeting, created inside the Start tap (iOS rule)
+async function startAudio() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  const ctx = actx;
+  if (ctx.state !== 'running') await ctx.resume().catch(() => {});
+  const src = ctx.createMediaStreamSource(stream);
+  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  const ratio = ctx.sampleRate / RATE;
+  let carry = 0;
+  proc.onaudioprocess = ev => {
+    if (!M || M.stopping) return;
+    const now = Date.now();
+    if (M.lastAudio && now - M.lastAudio > 5000) {
+      M.gaps.push(hhmm(new Date(M.lastAudio)) + '-' + hhmm(new Date(now)));
+      cutPiece(new Date(M.lastAudio));
+    }
+    M.lastAudio = now;
+    const inp = ev.inputBuffer.getChannelData(0);
+    // simple decimation with averaging
+    for (let pos = carry; pos < inp.length; pos += ratio) {
+      const a = Math.floor(pos), b = Math.min(inp.length, Math.floor(pos + ratio));
+      let s = 0, n = 0; for (let k = a; k < Math.max(a + 1, b); k++) { s += inp[k]; n++; }
+      const v = Math.max(-1, Math.min(1, s / n));
+      M.buf.push(v < 0 ? v * 0x8000 : v * 0x7fff);
+    }
+    carry = ((carry - inp.length) % ratio + ratio) % ratio;
+    if (M.buf.length >= M.chunkSec * RATE) cutPiece(new Date(now));
+  };
+  src.connect(proc); proc.connect(ctx.destination);
+  audio = { stream, ctx, src, proc };
+}
+function closeCtx() { if (actx) { actx.close().catch(() => {}); actx = null; } }
+function stopAudio() {
+  if (!audio) return;
+  try { audio.proc.disconnect(); audio.src.disconnect(); } catch (e) {}
+  audio.stream.getTracks().forEach(t => t.stop());
+  audio = null;
+}
+async function ensureAudio() {
+  if (!M || M.stopping) return;
+  const live = audio && audio.stream.getAudioTracks().some(t => t.readyState === 'live');
+  if (audio && live) { if (audio.ctx.state !== 'running') await audio.ctx.resume().catch(() => {}); return; }
+  stopAudio();
+  try { await startAudio(); } catch (e) { M.note = 'Mic lost: ' + e.message; }
+}
+
+// ---------- pieces and queue ----------
+function cutPiece(endTime) {
+  if (!M || !M.buf.length) { if (M) M.pieceStart = new Date(); return; }
+  const samples = Int16Array.from(M.buf); M.buf = [];
+  const piece = { start: M.pieceStart, end: endTime, wav: b64FromBytes(wavBytes(samples)), tries: 0 };
+  M.pieceStart = new Date();
+  M.pieces.push(piece);
+  runQueue();
+}
+async function runQueue() {
+  if (!M || M.busy) return;
+  M.busy = true;
+  try {
+    for (;;) {
+      const p = M.pieces.find(x => x.text === undefined && (!x.retryAt || x.retryAt <= Date.now()));
+      if (!p) break;
+      try {
+        const prev = M.pieces.filter(x => x.text && x.start < p.start).slice(-1)[0];
+        p.text = await transcribe(p.wav, prev ? prev.text.slice(-600) : '');
+        p.wav = null;
+        M.done++;
+        $('last').textContent = p.text.slice(-300);
+        saveLocal();
+        if (!M.end && M.done % PUSH_EVERY_CHUNKS === 0) pushNow(false);
+      } catch (e) {
+        p.tries++; M.note = e.message;
+        if (p.tries >= 5) { p.text = '[transcription failed for this part: ' + e.message.slice(0, 80) + ']'; p.wav = null; }
+        else p.retryAt = Date.now() + [5, 15, 45, 90][p.tries - 1] * 1000;
+      }
+    }
+  } finally { M.busy = false; }
+  const waiting = M.pieces.find(x => x.text === undefined);
+  if (waiting && waiting.retryAt) setTimeout(runQueue, Math.max(1000, waiting.retryAt - Date.now()));
+}
+
+// ---------- wake lock ----------
+async function keepAwake() {
+  try { if ('wakeLock' in navigator && (!wakeLock || wakeLock.released)) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && M && !M.stopping) { keepAwake(); ensureAudio(); }
+});
+
+// ---------- UI ----------
+function show(id) { for (const s of ['main', 'settings', 'rec']) $(s).classList.toggle('hidden', s !== id); }
+function fmtDur(ms) { const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  return (h ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(x).padStart(2, '0'); }
+function renderStat() {
+  if (!M) return;
+  $('clock').textContent = fmtDur(Date.now() - M.start);
+  const queued = M.pieces.filter(p => p.text === undefined).length;
+  $('stat').textContent = `${M.done} parts transcribed` + (queued ? `, ${queued} waiting` : '') +
+    (M.lastPush ? `\nsaved ${hhmm(M.lastPush)}` : '') + (M.gaps.length ? `\ngaps: ${M.gaps.join(', ')}` : '') +
+    (M.pushError ? `\nsave failed, will retry` : '') + (M.note ? `\n${M.note.slice(0, 120)}` : '');
+}
+async function renderMain() {
+  const list = await loadWorkstreams();
+  const sel = $('ws'), last = sel.value || store.get('lastWs', 'euroports-general');
+  sel.innerHTML = list.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+  sel.value = list.some(x => x[0] === last) ? last : list[0][0];
+  const recent = store.get('recent', []);
+  $('recent').innerHTML = recent.length ? '' : '<li class="muted">None yet</li>';
+  recent.forEach((r, i) => {
+    const li = document.createElement('li');
+    const d = new Date(r.start);
+    li.innerHTML = `${fileStamp(d).replace('_', ' ')} · ${r.ws} · ${r.end ? Math.round((r.end - r.start) / 60000) + ' min' : 'not stopped'} · ` +
+      (r.pushed ? '<span class="ok">saved</span>' : '<span class="err">not saved</span>');
+    if (!r.pushed) {
+      const b = document.createElement('button'); b.textContent = 'Retry save';
+      b.onclick = async () => { b.disabled = true;
+        try { await ghPut(r.path, r.content, 'Transcript (retry) ' + r.path); r.pushed = true; recent[i] = r; store.set('recent', recent); }
+        catch (e) { alert(e.message); }
+        renderMain(); };
+      li.appendChild(document.createElement('br')); li.appendChild(b);
+    }
+    $('recent').appendChild(li);
+  });
+  if (!store.get('gkey', '') || !store.get('ghtoken', '')) $('mainMsg').innerHTML = '<span class="err">Open Settings and enter both keys first.</span>';
+  else $('mainMsg').textContent = '';
+}
+
+$('start').onclick = async () => {
+  if (!store.get('gkey', '') || !store.get('ghtoken', '')) { $('openSettings').onclick(); return; }
+  closeCtx();
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+  actx.resume().catch(() => {});
+  const ws = $('ws').value; store.set('lastWs', ws);
+  const start = new Date();
+  const folder = ws === 'private' ? 'personal/tr/' : 'tr/';
+  M = { ws, start, path: folder + fileStamp(start) + '_' + ws + '.md', pieces: [], buf: [], gaps: [], done: 0,
+        pieceStart: start, chunkSec: Math.max(store.get('debug', false) ? 2 : 30, +store.get('chunk', 60) || 60), model: '', note: '' };
+  try { M.model = await getModel(); } catch (e) { M.note = e.message; }
+  try { await startAudio(); }
+  catch (e) { M = null; closeCtx(); $('mainMsg').innerHTML = '<span class="err">Microphone: ' + e.message + '</span>'; return; }
+  await keepAwake();
+  $('recWs').textContent = $('ws').selectedOptions[0].textContent + ' · ' + hhmm(start);
+  $('last').textContent = '';
+  show('rec');
+  tick = setInterval(() => { renderStat(); ensureAudio(); if (M && M.pushError && !M.busy) pushNow(false); }, 1000);
+  pushNow(false);
+};
+
+$('stop').onclick = async () => {
+  if (!M || M.stopping) return;
+  if (!confirm('Stop recording?')) return;
+  M.stopping = true;
+  cutPiece(new Date());
+  stopAudio(); closeCtx();
+  M.end = new Date();
+  $('stop').disabled = true;
+  // wait for remaining pieces (max ~4 minutes)
+  for (let i = 0; i < 240 && M.pieces.some(p => p.text === undefined); i++) {
+    renderStat(); $('stat').textContent += '\nfinishing transcription...';
+    if (!M.busy) runQueue();
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  M.pieces.filter(p => p.text === undefined).forEach(p => { p.text = '[not transcribed: stopped before this part was done]'; });
+  await pushNow(true);
+  const ok = M.pushed;
+  clearInterval(tick); tick = null;
+  try { if (wakeLock) await wakeLock.release(); } catch (e) {}
+  M = null;
+  $('stop').disabled = false;
+  show('main'); await renderMain();
+  $('mainMsg').innerHTML = ok ? '<span class="ok">Saved to vault-inbox.</span>' : '<span class="err">Not saved yet. Use Retry save below.</span>';
+};
+
+// a tap on the dark screen restarts the mic if iOS stopped it
+$('rec').addEventListener('click', ev => { if (ev.target.id !== 'stop' && M && !M.stopping) { keepAwake(); ensureAudio(); } });
+
+$('openSettings').onclick = async () => {
+  $('gkey').value = store.get('gkey', ''); $('ghtoken').value = store.get('ghtoken', '');
+  $('chunk').value = String(store.get('chunk', 60));
+  show('settings');
+  const cur = store.get('model', '');
+  $('model').innerHTML = '<option value="">Auto (newest Flash)</option>' + (cur ? `<option value="${cur}">${cur}</option>` : '');
+  $('model').value = cur;
+};
+$('closeSettings').onclick = () => { show('main'); renderMain(); };
+$('test').onclick = async () => {
+  store.set('gkey', $('gkey').value.trim()); store.set('ghtoken', $('ghtoken').value.trim());
+  store.set('model', $('model').value); store.set('chunk', +$('chunk').value || 60); store.set('autoModel', '');
+  const out = [];
+  try {
+    const names = await listModels(store.get('gkey', ''));
+    const auto = pickModel(names);
+    const cur = store.get('model', '');
+    $('model').innerHTML = `<option value="">Auto (${auto || 'none found'})</option>` +
+      names.filter(n => /gemini/i.test(n)).map(n => `<option value="${n}">${n}</option>`).join('');
+    $('model').value = cur;
+    out.push('<span class="ok">Gemini key works. Model: ' + (cur || auto) + '</span>');
+  } catch (e) { out.push('<span class="err">' + e.message + '</span>'); }
+  try {
+    const r = await gh('');
+    if (!r.ok) throw new Error('GitHub ' + r.status + ' (check token and repo access)');
+    const j = await r.json();
+    if (!j.permissions || !j.permissions.push) throw new Error('GitHub token can read but not write vault-inbox');
+    out.push('<span class="ok">GitHub token works for ' + REPO + '</span>');
+  } catch (e) { out.push('<span class="err">' + e.message + '</span>'); }
+  $('setMsg').innerHTML = out.join('<br>');
+};
+
+renderMain();
+</script>
+</body>
+</html>
