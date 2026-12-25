@@ -80,7 +80,7 @@
   <label for="ghtoken">GitHub token (vault-inbox only)</label>
   <input id="ghtoken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
   <label for="model">Gemini model</label>
-  <select id="model"><option value="">Auto (newest Flash)</option></select>
+  <select id="model"><option value="">Auto (Gemini Transcribe 1)</option></select>
   <label for="chunk">Seconds per piece</label>
   <select id="chunk">
     <option value="60">60 (time stamp every minute)</option>
@@ -110,19 +110,13 @@ const REPO = 'azmd9/vault-inbox';
 const TZ = 'Europe/Brussels';
 const RATE = 16000;
 const PUSH_EVERY_CHUNKS = 3;
-const DEFAULT_WS = [
+const DEFAULT_WS = [   // used until workstreams.json has been read; third value 'private' = personal/tr/
   ['euroports-general','Euroports general'],
-  ['orbian','Orbian Flex Pay'],
-  ['factoring','Factoring'],
-  ['cash-presentation','Cash presentation'],
-  ['sf','SF (senior facility)'],
-  ['bmg-pool','BMG pool'],
-  ['palm','Palm'],
-  ['budget-2027','Budget 2027'],
-  ['card-to-account','Card to Account'],
   ['unsure','Unsure (work)'],
-  ['private','Private'],
+  ['private','Private','private'],
 ];
+const isPrivate = ws => ws === 'private' || store.get('wsList', DEFAULT_WS).some(x => x[0] === ws && x[2] === 'private');
+const folderFor = ws => isPrivate(ws) ? 'personal/tr/' : 'tr/';
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -175,9 +169,10 @@ function pickModel(names) {
   flash.sort((a, b) => ver(b) - ver(a) || (a.includes('preview') - b.includes('preview')) || a.length - b.length);
   return flash[0] || '';
 }
-async function getModel() {
-  const chosen = store.get('model', '');
-  if (chosen) return chosen;
+const AUTO_MODEL = 'gemini-transcribe-1';
+const isTranscribe = m => /transcribe/i.test(m);
+const getModel = async () => store.get('model', '') || AUTO_MODEL;
+async function getFlash() {
   const cached = store.get('autoModel', '');
   if (cached) return cached;
   const m = pickModel(await listModels(store.get('gkey', '')));
@@ -191,24 +186,83 @@ Separate speakers as "Speaker 1:", "Speaker 2:" and so on, one turn per line. Ke
 The audio is one piece of a longer recording, so it may start or end in the middle of a sentence.
 Mark unclear words as [unclear]. If there is no speech, answer exactly: [no speech]
 Output only the transcript lines, nothing else.`;
-async function transcribe(wavB64, prevTail) {
-  const key = store.get('gkey', '');
-  const model = await getModel();
+async function callGemini(model, body) {
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': store.get('gkey', '') }, body: JSON.stringify(body) });
+  if (!r.ok) {
+    const e = new Error('Gemini ' + r.status + ': ' + (await r.text()).slice(0, 300));
+    e.status = r.status; throw e;
+  }
+  const j = await r.json();
+  return ((j.candidates || [])[0]?.content?.parts || []).filter(p => !p.thought);  // never the model's working notes
+}
+// Transcribe models: no prompt, options go in audioTranscriptionConfig. If a
+// combination is refused (400), try the next, simpler one and remember it.
+const VARIANTS = [
+  v => ({ diarization: true, languageCodes: ['nl-NL', 'en-US', 'fr-FR'], ...(v.length ? { customVocabulary: v } : {}) }),
+  v => ({ diarization: true, ...(v.length ? { customVocabulary: v } : {}) }),
+  () => ({ diarization: true }),
+];
+const variantOf = {};   // model -> index that works; VARIANTS.length = refused, use Flash (until the app restarts)
+function speakerLines(ps) {
+  const segs = ps.filter(p => p.audioTranscription).map(p => p.audioTranscription);
+  if (!segs.length) return ps.map(p => p.text || '').join('').trim();
+  const lines = []; let last = null;
+  for (const t of segs) {
+    const txt = (t.text || (t.words || []).map(w => w.word).join(' ')).trim();
+    if (!txt) continue;
+    const n = (String(t.speakerLabel || '').match(/\d+/) || [])[0];
+    const who = t.speakerLabel ? 'Speaker ' + (n || t.speakerLabel) : '';
+    if (lines.length && who === last) lines[lines.length - 1] += ' ' + txt;
+    else lines.push(who ? who + ': ' + txt : txt);
+    last = who;
+  }
+  return lines.join('\n') || ps.map(p => p.text || '').join('').trim();
+}
+async function withTranscribe(model, wavB64) {
+  const vocab = store.get('vocab', []).slice(0, 1000);
+  for (let i = variantOf[model] || 0; i < VARIANTS.length; i++) {
+    try {
+      const ps = await callGemini(model, { contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: wavB64 } }] }],
+        generationConfig: { audioTranscriptionConfig: VARIANTS[i](vocab) } });
+      variantOf[model] = i;
+      return speakerLines(ps);
+    } catch (e) {
+      if (e.status !== 400 && e.status !== 404) throw e;
+      variantError = e.message;
+      if (e.status === 404) break;
+    }
+  }
+  variantOf[model] = VARIANTS.length;
+  return null;
+}
+let variantError = '';
+async function withFlash(model, wavB64, prevTail) {
   const vocab = store.get('vocab', []);
   let text = PROMPT;
   if (vocab.length) text += '\n\nSpelling list. When one of these names or terms is spoken, write it exactly like this. Never insert a name that was not spoken:\n' + vocab.join('; ');
   if (prevTail) text += '\n\nPrevious text, for continuity only, do not repeat it:\n' + prevTail;
-  const body = { contents: [{ role: 'user', parts: [{ text }, { inline_data: { mime_type: 'audio/wav', data: wavB64 } }] }] };
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
-  if (!r.ok) {
-    const t = (await r.text()).slice(0, 300);
-    if (r.status === 404 && !store.get('model', '')) store.set('autoModel', '');
-    throw new Error('Gemini ' + r.status + ': ' + t);
+  try {
+    const ps = await callGemini(model, { contents: [{ role: 'user', parts: [{ text }, { inline_data: { mime_type: 'audio/wav', data: wavB64 } }] }] });
+    return ps.map(p => p.text || '').join('').trim();
+  } catch (e) { if (e.status === 404) store.set('autoModel', ''); throw e; }
+}
+// Returns { text, model }. Transcribe first; Flash when Transcribe is refused,
+// keeps failing (tries >= 3) or hears nothing (second opinion, so no speech is lost).
+async function transcribe(wavB64, prevTail, tries = 0) {
+  const model = await getModel();
+  if (!isTranscribe(model)) return { text: await withFlash(model, wavB64, prevTail) || '[no speech]', model };
+  if (tries < 3 && (variantOf[model] || 0) < VARIANTS.length) {
+    const text = await withTranscribe(model, wavB64);
+    if (text) return { text, model };
   }
-  const j = await r.json();
-  const out = ((j.candidates || [])[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
-  return out || '[no speech]';
+  const flash = await getFlash();
+  return { text: await withFlash(flash, wavB64, prevTail) || '[no speech]', model: flash };
+}
+// put the text on the piece and note in the header which model(s) were used
+function setPiece(m, p, res) {
+  p.text = res.text; p.model = res.model;
+  m.model = [...new Set(m.pieces.map(x => x.model).filter(Boolean))].join(', ');
 }
 
 // ---------- GitHub ----------
@@ -269,6 +323,7 @@ function meetingFile(m) {
     'gaps: ' + (m.gaps.length ? '[' + m.gaps.map(g => `"${g}"`).join(', ') + ']' : '[]'),
     'device: ' + (m.device || 'iPhone'),
     'model: ' + (m.model || ''),
+    ...(isTranscribe(m.model || '') ? ['speakers: numbering restarts at every time stamp'] : []),
     '---', '',
   ].join('\n');
   const body = m.pieces.filter(p => p.text !== undefined).sort((a, b) => a.start - b.start)
@@ -362,7 +417,7 @@ async function runQueue() {
       if (!p) break;
       try {
         const prev = M.pieces.filter(x => x.text && x.start < p.start).slice(-1)[0];
-        p.text = await transcribe(p.wav, prev ? prev.text.slice(-600) : '');
+        setPiece(M, p, await transcribe(p.wav, prev ? prev.text.slice(-600) : '', p.tries));
         p.wav = null;
         M.done++;
         $('last').textContent = p.text.slice(-300);
@@ -403,7 +458,9 @@ async function renderMain() {
   loadVocab();
   const list = await loadWorkstreams();
   const sel = $('ws'), last = sel.value || store.get('lastWs', 'euroports-general');
-  sel.innerHTML = list.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+  const opts = l => l.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+  sel.innerHTML = `<optgroup label="Work">${opts(list.filter(x => x[2] !== 'private' && x[0] !== 'private'))}</optgroup>` +
+    `<optgroup label="Private">${opts(list.filter(x => x[2] === 'private' || x[0] === 'private'))}</optgroup>`;
   sel.value = list.some(x => x[0] === last) ? last : list[0][0];
   const recent = store.get('recent', []);
   $('recent').innerHTML = recent.length ? '' : '<li class="muted">None yet</li>';
@@ -434,7 +491,7 @@ $('start').onclick = async () => {
   actx.resume().catch(() => {});
   const ws = $('ws').value; store.set('lastWs', ws);
   const start = new Date();
-  const folder = ws === 'private' ? 'personal/tr/' : 'tr/';
+  const folder = folderFor(ws);
   M = { ws, start, path: folder + fileStamp(start) + '_' + ws + '.md', pieces: [], buf: [], gaps: [], done: 0,
         pieceStart: start, chunkSec: Math.max(store.get('debug', false) ? 2 : 30, +store.get('chunk', 60) || 60), model: '', note: '' };
   try { M.model = await getModel(); } catch (e) { M.note = e.message; }
@@ -531,7 +588,7 @@ $('upGo').onclick = async () => {
   const sec = Math.max(store.get('debug', false) ? 2 : 30, +store.get('chunk', 60) || 60);
   const n = Math.max(1, Math.ceil((U.dur - 0.5) / sec));
   const m = { ws, start, end: null, gaps: [], device: 'iPhone (upload ' + U.name + ')', model: '', pushed: false,
-              path: (ws === 'private' ? 'personal/tr/' : 'tr/') + fileStamp(start) + '_' + ws + '.md',
+              path: folderFor(ws) + fileStamp(start) + '_' + ws + '.md',
               pieces: Array.from({ length: n }, (_, i) => ({ start: new Date(+start + i * sec * 1000) })) };
   U.running = true; $('upGo').disabled = true; $('upCancel').textContent = 'Stop';
   await keepAwake();
@@ -541,7 +598,7 @@ $('upGo').onclick = async () => {
     $('mainMsg').textContent = `Transcribing ${i + 1} of ${n}. Keep this app open.`;
     const prev = i ? m.pieces[i - 1].text : '';
     for (let t = 0; t < 5 && !U.cancel; t++) {
-      try { m.pieces[i].text = await transcribe(pieceWav(U.ab, i, sec), prev ? prev.slice(-600) : ''); break; }
+      try { setPiece(m, m.pieces[i], await transcribe(pieceWav(U.ab, i, sec), prev ? prev.slice(-600) : '', t)); break; }
       catch (e) {
         $('mainMsg').textContent = `Piece ${i + 1}: ${e.message.slice(0, 100)}. Retrying...`;
         if (t === 4) m.pieces[i].text = '[transcription failed for this part: ' + e.message.slice(0, 80) + ']';
@@ -567,7 +624,7 @@ $('openSettings').onclick = async () => {
   $('chunk').value = String(store.get('chunk', 60));
   show('settings');
   const cur = store.get('model', '');
-  $('model').innerHTML = '<option value="">Auto (newest Flash)</option>' + (cur ? `<option value="${cur}">${cur}</option>` : '');
+  $('model').innerHTML = '<option value="">Auto (Gemini Transcribe 1)</option>' + (cur ? `<option value="${cur}">${cur}</option>` : '');
   $('model').value = cur;
 };
 $('closeSettings').onclick = () => { show('main'); renderMain(); };
@@ -577,12 +634,24 @@ $('test').onclick = async () => {
   const out = [];
   try {
     const names = await listModels(store.get('gkey', ''));
-    const auto = pickModel(names);
     const cur = store.get('model', '');
-    $('model').innerHTML = `<option value="">Auto (${auto || 'none found'})</option>` +
-      names.filter(n => /gemini/i.test(n)).map(n => `<option value="${n}">${n}</option>`).join('');
+    $('model').innerHTML = '<option value="">Auto (Gemini Transcribe 1)</option>' +
+      names.filter(n => /gemini/i.test(n) && !/(live|tts|image|embed)/i.test(n)).map(n => `<option value="${n}">${n}</option>`).join('');
+    if (cur && !names.includes(cur)) $('model').innerHTML += `<option value="${cur}">${cur}</option>`;
     $('model').value = cur;
-    out.push('<span class="ok">Gemini key works. Model: ' + (cur || auto) + '</span>');
+    await loadVocab();
+    const model = cur || AUTO_MODEL;
+    if (isTranscribe(model)) {
+      // real request with 2 seconds of faint noise: shows whether Google accepts the options
+      delete variantOf[model];
+      const noise = Int16Array.from({ length: RATE * 2 }, () => (Math.random() - 0.5) * 60);
+      const t0 = Date.now();
+      await withTranscribe(model, b64FromBytes(wavBytes(noise)));
+      const v = variantOf[model], sec = ((Date.now() - t0) / 1000).toFixed(1);
+      if (v < VARIANTS.length) out.push(`<span class="ok">Gemini key works. Model: ${model} (${sec} s), ` +
+        ['speakers, spelling list and languages on', 'speakers and spelling list on', 'speakers on, spelling list not accepted'][v] + '</span>');
+      else out.push(`<span class="err">${model} was refused, the page uses ${await getFlash()} instead. ${variantError.slice(0, 160)}</span>`);
+    } else out.push('<span class="ok">Gemini key works. Model: ' + model + '</span>');
   } catch (e) { out.push('<span class="err">' + e.message + '</span>'); }
   try {
     const r = await gh('');
