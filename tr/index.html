@@ -200,29 +200,25 @@ async function callGemini(model, body) {
 // combination is refused (400), try the next, simpler one and remember it.
 const LANGS = ['nl-NL', 'en-US', 'fr-FR'];
 const voc = v => v.length ? { customVocabulary: v } : {};
-const VARIANTS = [   // the first two give word times, which voice matching needs
-  v => ({ diarization: true, wordTimestamp: true, languageCodes: LANGS, ...voc(v) }),
-  v => ({ diarization: true, wordTimestamp: true, ...voc(v) }),
+const VARIANTS = [
   v => ({ diarization: true, languageCodes: LANGS, ...voc(v) }),
   v => ({ diarization: true, ...voc(v) }),
   () => ({ diarization: true }),
 ];
-const VARIANT_TEXT = ['fixed speaker numbers, spelling list and languages on', 'fixed speaker numbers and spelling list on',
-  'speakers, spelling list and languages on, numbers not fixed', 'speakers and spelling list on, numbers not fixed', 'speakers on, spelling list not accepted'];
+const VARIANT_TEXT = ['speakers, spelling list and languages on', 'speakers and spelling list on', 'speakers on, spelling list not accepted'];
 const variantOf = {};   // model -> index that works; VARIANTS.length = refused, use Flash (until the app restarts)
 
 // ---------- same speaker number through the whole recording ----------
-// Transcribe numbers speakers per request. So every piece is sent with a short
-// clip of each known voice in front. The label heard in clip 2 is speaker 2.
-// Fixed: "Speaker 2". Only valid inside one time block: "Speaker A". Not sure: "Speaker ?".
-const CLIP_MAX = 6, CLIP_MIN = 1.5, CLIP_GAP = 0.8, MAX_VOICES = 8;
+// Google numbers speakers per request. The text of each minute is a preview
+// with letters (Speaker A). Every BLOCK_SEC the audio is sent once more as one
+// block, with a short clip of each known voice in front: the label heard in the
+// clip of voice 2 is speaker 2. That text replaces the preview.
+const BLOCK_SEC = 480, CLIP_MAX = 12, CLIP_MIN = 1.5, CLIP_GAP = 0.8, MAX_VOICES = 8;
+const blockSec = () => store.get('debug', false) && store.get('blockSec', 0) || BLOCK_SEC;
+let blocksRefused = false;
 const secs = x => x === undefined || x === null || x === '' ? NaN : parseFloat(x);
 const letter = n => String.fromCharCode(64 + Math.min(26, Math.max(1, n)));
 const lettered = t => t.replace(/^Speaker (\d+):/gm, (_, n) => `Speaker ${letter(+n)}:`);
-function samplesFromWav(b64) {
-  const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
-  return new Int16Array(u.buffer, 44);
-}
 function toLines(items) {   // items: { who, text }
   const lines = []; let last = null;
   for (const t of items) {
@@ -262,57 +258,111 @@ function withClips(voices, piece) {
   all.set(piece, n);
   return { all, wins, lead: n / RATE };
 }
-function matchVoices(words, wins, lead, piece, voices) {
-  const mid = w => (w.a + w.b) / 2, claims = {}; let unheard = false;
+// joins audio parts into one clip per voice, longest stretches first
+function clipOf(words, raw, pcm, lead) {
+  const runs = []; let cur = null;
+  for (const w of words) {
+    if (w.raw !== raw) { cur = null; continue; }
+    if (cur && w.a - cur.b < 0.6) cur.b = w.b; else runs.push(cur = { a: w.a, b: w.b });
+  }
+  runs.sort((x, y) => (y.b - y.a) - (x.b - x.a));
+  const take = []; let left = CLIP_MAX;
+  for (const r of runs.slice(0, 3)) {
+    const len = Math.min(r.b - r.a, left, CLIP_MAX / 2);
+    if (len < CLIP_MIN) break;
+    take.push(pcm.slice(Math.max(0, Math.round((r.a - lead) * RATE)), Math.round((r.a - lead + len) * RATE))); left -= len;
+  }
+  const clip = new Int16Array(take.reduce((n, t) => n + t.length, 0)); let at = 0;
+  for (const t of take) { clip.set(t, at); at += t.length; }
+  return clip;
+}
+// words of a block -> name per word, and new or better voice clips
+function matchVoices(words, wins, lead, pcm, voices, lastId) {
+  const mid = w => (w.a + w.b) / 2, claims = {};
   for (const win of wins) {
     const tally = {}; let sum = 0;
     for (const w of words) if (mid(w) >= win.a - 0.2 && mid(w) <= win.b + 0.2) { const d = Math.max(0.05, w.b - w.a); tally[w.raw] = (tally[w.raw] || 0) + d; sum += d; }
     const best = Object.entries(tally).sort((x, y) => y[1] - x[1])[0];
-    if (!best || best[1] / sum < 0.7) { unheard = true; continue; }
-    (claims[best[0]] = claims[best[0]] || []).push(win.id);
+    if (best && best[1] / sum >= 0.6) (claims[best[0]] = claims[best[0]] || []).push(win.id);
   }
-  const body = words.filter(w => mid(w) >= lead - CLIP_GAP / 2);
-  const name = {}, fresh = [];
+  const body = words.filter(w => mid(w) >= lead - CLIP_GAP / 2), name = {}, fresh = [], same = [];
+  let room = MAX_VOICES - voices.length;
   for (const raw of [...new Set(body.map(w => w.raw))]) {
-    const ids = claims[raw] || [];
-    if (ids.length === 1) name[raw] = ids[0];
-    else if (ids.length > 1) name[raw] = '?';        // two known voices got one label
-    const run = longestRun(body, raw);
-    const clip = run ? piece.slice(Math.max(0, Math.round((run.a - lead) * RATE)), Math.round((Math.min(run.b, run.a + CLIP_MAX) - lead) * RATE)) : null;
-    const long = clip ? clip.length / RATE : 0;
-    if (ids.length === 1) {                           // keep a longer clip when there is one
+    const ids = claims[raw] || [], clip = clipOf(body, raw, pcm, lead);
+    if (ids.length) {
+      name[raw] = ids[0];
+      for (const dup of ids.slice(1)) same.push([dup, ids[0]]);   // Google hears these as one voice
       const v = voices.find(x => x.id === ids[0]);
-      if (long > v.clip.length / RATE + 1) fresh.push({ id: v.id, clip });
-    } else if (!ids.length) {
-      const next = Math.max(0, ...voices.map(v => v.id), ...fresh.map(v => v.id)) + 1;
-      if (unheard || long < CLIP_MIN || next > MAX_VOICES) name[raw] = '?';
-      else { name[raw] = next; fresh.push({ id: next, clip }); }
+      if (clip.length > v.clip.length + RATE) fresh.push({ id: v.id, clip });
+    } else if (!clip.length) name[raw] = '?';
+    else { name[raw] = ++lastId; if (room-- > 0) fresh.push({ id: lastId, clip }); }
+  }
+  return { body: body.map(w => ({ who: 'Speaker ' + name[w.raw], text: w.text, t: mid(w) - lead })), fresh, same, lastId };
+}
+// One request for several pieces. Returns false when fixed numbers are not possible.
+async function transcribeBlock(m, ps) {
+  const model = await getModel();
+  if (!isTranscribe(model) || blocksRefused) return false;
+  const pcm = new Int16Array(ps.reduce((n, p) => n + p.pcm.length, 0)), from = []; let at = 0;
+  for (const p of ps) { pcm.set(p.pcm, at); from.push(at / RATE); at += p.pcm.length; }
+  m.voices = m.voices || [];
+  const mix = withClips(m.voices, pcm);
+  const vocab = store.get('vocab', []).slice(0, 1000), cfg = { ...VARIANTS[Math.min(variantOf[model] || 0, VARIANTS.length - 1)](vocab), wordTimestamp: true };
+  let words;
+  try {
+    words = timedWords(await callGemini(model, { contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: b64FromBytes(wavBytes(mix.all)) } }] }],
+      generationConfig: { audioTranscriptionConfig: cfg } }));
+  } catch (e) { if (e.status === 400 || e.status === 404) { blocksRefused = true; return false; } throw e; }
+  if (!words) return false;
+  // Google sometimes repeats or skips a passage in a long block: then use shorter blocks
+  let top = 0, back = 0; for (const w of words) { if (w.a < top - 0.5) back++; top = Math.max(top, w.a); }
+  const count = t => (t || '').split(/\s+/).length, had = ps.reduce((n, p) => n + count(p.text), 0);
+  const spoken = words.filter(w => w.a >= mix.lead).length;
+  if (back > 3 || (ps.every(p => p.text) && spoken < had * 0.8)) {
+    if (ps.length < 2 || pcm.length / RATE < 90) return false;
+    const h = Math.ceil(ps.length / 2);
+    const one = await transcribeBlock(m, ps.slice(0, h)), two = await transcribeBlock(m, ps.slice(h));
+    return one || two;
+  }
+  const res = matchVoices(words, mix.wins, mix.lead, pcm, m.voices, m.lastId || 0);
+  m.lastId = res.lastId;
+  m.same = [...(m.same || []), ...res.same];
+  m.voices = m.voices.filter(v => !res.same.some(([dup]) => dup === v.id));
+  ps.forEach((p, i) => {
+    const text = toLines(res.body.filter(w => (i === 0 || w.t >= from[i]) && (i === ps.length - 1 || w.t < from[i + 1])));
+    if (text) { p.text = text; p.model = model; p.fixed = true; p.wav = null; }   // nothing heard: the preview stays
+  });
+  for (const v of res.fresh) { const old = m.voices.find(x => x.id === v.id); if (old) old.clip = v.clip; else m.voices.push(v); }
+  m.model = [...new Set(m.pieces.map(x => x.model).filter(Boolean))].join(', ');
+  return true;
+}
+const waiting = m => m.pieces.filter(p => p.pcm);
+async function runBlocks(m, final) {
+  if (m.blockBusy || (m.blockAt && m.blockAt > Date.now())) return;
+  m.blockBusy = true;
+  try {
+    for (;;) {
+      const ps = [], max = blockSec(); let sec = 0;
+      for (const p of waiting(m)) { const d = p.pcm.length / RATE; if (ps.length && sec + d > max + 1) break; ps.push(p); sec += d; }
+      if (!ps.length || (!final && sec < max - 1)) break;
+      try { await transcribeBlock(m, ps); }
+      catch (e) {
+        m.blockTries = (m.blockTries || 0) + 1; m.note = e.message;
+        if (m.blockTries < 4) { m.blockAt = Date.now() + 10000 * m.blockTries; break; }
+      }
+      m.blockTries = 0; ps.forEach(p => { p.pcm = null; });   // done, or given up: the preview stays
+      saveLocal(m);
     }
-  }
-  return { text: toLines(body.map(w => ({ who: 'Speaker ' + name[w.raw], text: w.text }))), fresh };
+  } finally { m.blockBusy = false; }
 }
-function longestRun(words, raw) {   // longest stretch where only this voice speaks
-  let best = null, cur = null;
-  for (const w of words) {
-    if (w.raw === raw && cur && w.a - cur.b < 0.6) cur.b = w.b;
-    else cur = w.raw === raw ? { a: w.a, b: w.b } : null;
-    if (cur && (!best || cur.b - cur.a > best.b - best.a)) best = { ...cur };
-  }
-  return best;
-}
-async function withTranscribe(model, wavB64, voices = []) {
+async function withTranscribe(model, wavB64) {
   const vocab = store.get('vocab', []).slice(0, 1000);
   for (let i = variantOf[model] || 0; i < VARIANTS.length; i++) {
     try {
-      const cfg = VARIANTS[i](vocab), piece = cfg.wordTimestamp ? samplesFromWav(wavB64) : null;
-      const mix = piece ? withClips(voices, piece) : null;
-      const ask = data => callGemini(model, { contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data } }] }], generationConfig: { audioTranscriptionConfig: cfg } });
-      const ps = await ask(mix && voices.length ? b64FromBytes(wavBytes(mix.all)) : wavB64);
+      const ps = await callGemini(model, { contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: wavB64 } }] }],
+        generationConfig: { audioTranscriptionConfig: VARIANTS[i](vocab) } });
       variantOf[model] = i;
-      const words = mix && timedWords(ps);
-      if (words) return matchVoices(words, mix.wins, mix.lead, piece, voices);
-      // no word times: the clips can't be cut off, so ask again without them
-      return { text: localLines(mix && voices.length ? await ask(wavB64) : ps), fresh: [] };
+      return localLines(ps);
     } catch (e) {
       if (e.status !== 400 && e.status !== 404) throw e;
       variantError = e.message;
@@ -335,23 +385,20 @@ async function withFlash(model, wavB64, prevTail) {
 }
 // Returns { text, model }. Transcribe first; Flash when Transcribe is refused,
 // keeps failing (tries >= 3) or hears nothing (second opinion, so no speech is lost).
-async function transcribe(wavB64, prevTail, tries = 0, voices = []) {
+async function transcribe(wavB64, prevTail, tries = 0) {
   const model = await getModel();
   if (!isTranscribe(model)) return { text: await withFlash(model, wavB64, prevTail) || '[no speech]', model };
   if (tries < 3 && (variantOf[model] || 0) < VARIANTS.length) {
-    const res = await withTranscribe(model, wavB64, voices);
-    if (res && res.text) return { ...res, model };
+    const text = await withTranscribe(model, wavB64);
+    if (text) return { text, model };
   }
   const flash = await getFlash();
   return { text: lettered(await withFlash(flash, wavB64, '') || '[no speech]'), model: flash };
 }
 // put the text on the piece and note in the header which model(s) were used
 function setPiece(m, p, res) {
+  if (p.fixed) return;   // the block with fixed numbers was faster
   p.text = res.text; p.model = res.model;
-  for (const v of res.fresh || []) {
-    const old = (m.voices = m.voices || []).find(x => x.id === v.id);
-    if (old) old.clip = v.clip; else m.voices.push(v);
-  }
   m.model = [...new Set(m.pieces.map(x => x.model).filter(Boolean))].join(', ');
 }
 
@@ -413,7 +460,8 @@ function meetingFile(m) {
     'gaps: ' + (m.gaps.length ? '[' + m.gaps.map(g => `"${g}"`).join(', ') + ']' : '[]'),
     'device: ' + (m.device || 'iPhone'),
     'model: ' + (m.model || ''),
-    ...(isTranscribe(m.model || '') ? ['speakers: a number is the same voice in the whole recording, a letter only within one time block, ? is unknown'] : []),
+    ...(isTranscribe(m.model || '') ? ['speakers: a number is the same voice in the whole recording (one person can still have two numbers), a letter only counts within its own time block, ? is unknown'] : []),
+    ...((m.same || []).length ? ['same_voice: ' + m.same.map(([a, b]) => `${a}=${b}`).join(', ')] : []),
     '---', '',
   ].join('\n');
   const body = m.pieces.filter(p => p.text !== undefined).sort((a, b) => a.start - b.start)
@@ -493,10 +541,10 @@ async function ensureAudio() {
 function cutPiece(endTime) {
   if (!M || !M.buf.length) { if (M) M.pieceStart = new Date(); return; }
   const samples = Int16Array.from(M.buf); M.buf = [];
-  const piece = { start: M.pieceStart, end: endTime, wav: b64FromBytes(wavBytes(samples)), tries: 0 };
+  const piece = { start: M.pieceStart, end: endTime, wav: b64FromBytes(wavBytes(samples)), pcm: samples, tries: 0 };
   M.pieceStart = new Date();
   M.pieces.push(piece);
-  runQueue();
+  runQueue(); runBlocks(M, false);
 }
 async function runQueue() {
   if (!M || M.busy) return;
@@ -507,7 +555,7 @@ async function runQueue() {
       if (!p) break;
       try {
         const prev = M.pieces.filter(x => x.text && x.start < p.start).slice(-1)[0];
-        setPiece(M, p, await transcribe(p.wav, prev ? prev.text.slice(-600) : '', p.tries, M.voices));
+        setPiece(M, p, await transcribe(p.wav, prev ? prev.text.slice(-600) : '', p.tries));
         p.wav = null;
         M.done++;
         $('last').textContent = p.text.slice(-300);
@@ -604,9 +652,10 @@ $('stop').onclick = async () => {
   M.end = new Date();
   $('stop').disabled = true;
   // wait for remaining pieces (max ~4 minutes)
-  for (let i = 0; i < 240 && M.pieces.some(p => p.text === undefined); i++) {
+  for (let i = 0; i < 240 && (M.pieces.some(p => p.text === undefined) || waiting(M).length); i++) {
     renderStat(); $('stat').textContent += '\nfinishing transcription...';
     if (!M.busy) runQueue();
+    runBlocks(M, true);
     await new Promise(r => setTimeout(r, 1000));
   }
   M.pieces.filter(p => p.text === undefined).forEach(p => { p.text = '[not transcribed: stopped before this part was done]'; });
@@ -632,7 +681,7 @@ async function decodeFile(f) {
     return await new Promise((res, rej) => { const p = ctx.decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); });
   } finally { ctx.close().catch(() => {}); }
 }
-function pieceWav(ab, i, sec) {
+function piecePcm(ab, i, sec) {
   const sr = ab.sampleRate, from = Math.floor(i * sec * sr), to = Math.min(ab.length, Math.floor((i + 1) * sec * sr));
   const chans = []; for (let c = 0; c < ab.numberOfChannels; c++) chans.push(ab.getChannelData(c));
   const ratio = sr / RATE, n = Math.floor((to - from) / ratio), out = new Int16Array(n);
@@ -643,7 +692,7 @@ function pieceWav(ab, i, sec) {
     const v = Math.max(-1, Math.min(1, s / cnt));
     out[k] = v < 0 ? v * 0x8000 : v * 0x7fff;
   }
-  return b64FromBytes(wavBytes(out));
+  return out;
 }
 $('upload').onclick = () => {
   if (!store.get('gkey', '') || !store.get('ghtoken', '')) { $('openSettings').onclick(); return; }
@@ -684,11 +733,24 @@ $('upGo').onclick = async () => {
   await keepAwake();
   const push = async () => { try { await ghPut(m.path, meetingFile(m), 'Transcript upload ' + m.path); m.pushed = true; } catch (e) { m.pushed = false; } saveLocal(m); };
   try { m.model = await getModel(); } catch (e) {}
+  // long blocks first; minute by minute only where a block did not work
+  const per = Math.max(1, Math.round(blockSec() / sec));
+  for (let i = 0; i < n && !U.cancel && isTranscribe(m.model); i += per) {
+    $('mainMsg').textContent = `Transcribing ${i + 1} to ${Math.min(n, i + per)} of ${n}. Keep this app open.`;
+    const ps = m.pieces.slice(i, i + per); ps.forEach((p, k) => { p.pcm = piecePcm(U.ab, i + k, sec); });
+    let ok = false;
+    for (let t = 0; t < 3 && !U.cancel; t++) {
+      try { ok = await transcribeBlock(m, ps); break; } catch (e) { await new Promise(r => setTimeout(r, 5000 * (t + 1))); }
+    }
+    ps.forEach(p => { p.pcm = null; });
+    if (ok && i + per < n) await push(); else if (!ok && blocksRefused) break;
+  }
   for (let i = 0; i < n && !U.cancel; i++) {
+    if (m.pieces[i].text !== undefined) continue;
     $('mainMsg').textContent = `Transcribing ${i + 1} of ${n}. Keep this app open.`;
     const prev = i ? m.pieces[i - 1].text : '';
     for (let t = 0; t < 5 && !U.cancel; t++) {
-      try { setPiece(m, m.pieces[i], await transcribe(pieceWav(U.ab, i, sec), prev ? prev.slice(-600) : '', t, m.voices)); break; }
+      try { setPiece(m, m.pieces[i], await transcribe(b64FromBytes(wavBytes(piecePcm(U.ab, i, sec))), prev ? prev.slice(-600) : '', t)); break; }
       catch (e) {
         $('mainMsg').textContent = `Piece ${i + 1}: ${e.message.slice(0, 100)}. Retrying...`;
         if (t === 4) m.pieces[i].text = '[transcription failed for this part: ' + e.message.slice(0, 80) + ']';
@@ -737,9 +799,11 @@ $('test').onclick = async () => {
       const noise = Int16Array.from({ length: RATE * 2 }, () => (Math.random() - 0.5) * 60);
       const t0 = Date.now();
       await withTranscribe(model, b64FromBytes(wavBytes(noise)));
+      blocksRefused = false;
+      const tm = { pieces: [{ pcm: noise }] }; await transcribeBlock(tm, tm.pieces).catch(() => {});
       const v = variantOf[model], sec = ((Date.now() - t0) / 1000).toFixed(1);
       if (v < VARIANTS.length) out.push(`<span class="ok">Gemini key works. Model: ${model} (${sec} s), ` +
-        VARIANT_TEXT[v] + '</span>');
+        VARIANT_TEXT[v] + (blocksRefused ? ', speaker numbers not fixed' : ', fixed speaker numbers on') + '</span>');
       else out.push(`<span class="err">${model} was refused, the page uses ${await getFlash()} instead. ${variantError.slice(0, 160)}</span>`);
     } else out.push('<span class="ok">Gemini key works. Model: ' + model + '</span>');
   } catch (e) { out.push('<span class="err">' + e.message + '</span>'); }
